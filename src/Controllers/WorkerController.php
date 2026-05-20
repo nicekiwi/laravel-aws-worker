@@ -10,8 +10,8 @@ use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Http\Request;
 use Illuminate\Queue\Worker;
 use Illuminate\Contracts\Console\Kernel;
-use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Http\Response;
+use Symfony\Component\Console\Output\BufferedOutput;
 
 class WorkerController extends LaravelController
 {
@@ -28,43 +28,30 @@ class WorkerController extends LaravelController
     const LARAVEL_SCHEDULE_COMMAND = 'schedule';
 
     /**
-     * This method is nearly identical to ScheduleRunCommand shipped with Laravel, but since we are not interested
-     * in console output we couldn't reuse it
+     * Delegates to Laravel's schedule:run command, capturing its output so the
+     * HTTP response stays free of console noise. Calling $kernel->call() (rather
+     * than $kernel->bootstrap() + a hand-rolled loop) ensures the console
+     * Application is constructed and Artisan::starting() callbacks fire, which
+     * is what populates the Schedule singleton on Laravel 11+.
      *
      * @param Container $laravel
      * @param Kernel $kernel
-     * @param Schedule $schedule
      * @param Request $request
-     * @return array
+     * @return Response
      */
-    public function schedule(Container $laravel, Kernel $kernel, Schedule $schedule, Request $request)
+    public function schedule(Container $laravel, Kernel $kernel, Request $request)
     {
-        $command = $request->headers->get('X-Aws-Sqsd-Taskname', $this::LARAVEL_SCHEDULE_COMMAND);
-        if ($command != $this::LARAVEL_SCHEDULE_COMMAND) return $this->runSpecificCommand($kernel, $request->headers->get('X-Aws-Sqsd-Taskname'));
+        $command = $request->headers->get('X-Aws-Sqsd-Taskname', self::LARAVEL_SCHEDULE_COMMAND);
 
-        $kernel->bootstrap();
-        
-        $events = $schedule->dueEvents($laravel);
-        $eventsRan = 0;
-        $messages = [];
-
-        foreach ($events as $event) {
-            if (method_exists($event, 'filtersPass') && (new \ReflectionMethod($event, 'filtersPass'))->isPublic() && ! $event->filtersPass($laravel)) {
-                continue;
-            }
-
-            $messages[] = 'Running: '.$event->getSummaryForDisplay();
-
-            $event->run($laravel);
-
-            ++$eventsRan;
+        if ($command !== self::LARAVEL_SCHEDULE_COMMAND) {
+            return $this->runSpecificCommand($kernel, $command);
         }
 
-        if (count($events) === 0 || $eventsRan === 0) {
-            $messages[] = 'No scheduled commands are ready to run.';
-        }
+        $buffer = new BufferedOutput();
 
-        return $this->response($messages);
+        $kernel->call('schedule:run', [], $buffer);
+
+        return $this->response(array_filter(explode(PHP_EOL, $buffer->fetch())));
     }
 
     /**
